@@ -1,180 +1,120 @@
+import Contacts
 import SwiftUI
 
 struct ContentView: View {
-    @ObservedObject var viewModel: CalculatorViewModel
-    @State private var showHistory = false
-
-    var body: some View {
-        GeometryReader { geo in
-            if geo.size.width > geo.size.height {
-                HStack(spacing: 16) {
-                    display
-                    keypad
-                }
-                .padding()
-            } else {
-                VStack(spacing: 16) {
-                    display
-                    keypad
-                }
-                .padding()
-            }
-        }
-        .sheet(isPresented: $showHistory) {
-            HistoryView(viewModel: viewModel, isPresented: $showHistory)
-        }
-    }
-
-    private var display: some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            HStack {
-                Button {
-                    showHistory = true
-                } label: {
-                    Label("История", systemImage: "clock.arrow.circlepath")
-                }
-                .accessibilityIdentifier("historyButton")
-                Spacer()
-                if viewModel.memory != 0 {
-                    Text("M = \(formatNumber(viewModel.memory))")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("memoryLabel")
-                }
-            }
-            Spacer(minLength: 0)
-            if let message = viewModel.errorMessage {
-                Text(message)
-                    .font(.headline)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.trailing)
-                    .accessibilityIdentifier("errorLabel")
-            }
-            Text(viewModel.expression.isEmpty ? "0" : viewModel.expression)
-                .font(.system(size: 44, weight: .light).monospacedDigit())
-                .minimumScaleFactor(0.4)
-                .lineLimit(2)
-                .multilineTextAlignment(.trailing)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .accessibilityIdentifier("expressionLabel")
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var keypad: some View {
-        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-            row([key("MC", viewModel.memoryClear, .memory),
-                 key("MR", viewModel.memoryRecall, .memory),
-                 key("M−", viewModel.memorySubtract, .memory),
-                 key("M+", viewModel.memoryAdd, .memory)])
-            row([key("C", viewModel.clear, .function),
-                 key("⌫", viewModel.backspace, .function),
-                 key("(", { viewModel.append("(") }, .function),
-                 key(")", { viewModel.append(")") }, .function)])
-            row([digit("7"), digit("8"), digit("9"), op("÷")])
-            row([digit("4"), digit("5"), digit("6"), op("×")])
-            row([digit("1"), digit("2"), digit("3"), op("−")])
-            row([digit("0"), digit("."), key("%", { viewModel.append("%") }, .function), op("+")])
-            row([key("±", viewModel.toggleSign, .function),
-                 key("=", viewModel.equals, .equals, span: 3)])
-        }
-    }
-
-    private enum KeyStyle { case digit, op, function, memory, equals }
-
-    private struct Key {
-        let title: String
-        let action: () -> Void
-        let style: KeyStyle
-        let span: Int
-    }
-
-    private func key(_ title: String, _ action: @escaping () -> Void, _ style: KeyStyle, span: Int = 1) -> Key {
-        Key(title: title, action: action, style: style, span: span)
-    }
-
-    private func digit(_ text: String) -> Key {
-        key(text, { viewModel.append(text) }, .digit)
-    }
-
-    private func op(_ text: String) -> Key {
-        key(text, { viewModel.append(text) }, .op)
-    }
-
-    private func row(_ keys: [Key]) -> some View {
-        GridRow {
-            ForEach(Array(keys.enumerated()), id: \.offset) { _, k in
-                Button(action: k.action) {
-                    Text(k.title)
-                        .font(.title2.weight(.medium))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .foregroundStyle(foreground(k.style))
-                        .background(background(k.style), in: RoundedRectangle(cornerRadius: 14))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("key_\(k.title)")
-                .gridCellColumns(k.span)
-            }
-        }
-    }
-
-    private func foreground(_ style: KeyStyle) -> Color {
-        switch style {
-        case .equals, .op: return .white
-        default: return .primary
-        }
-    }
-
-    private func background(_ style: KeyStyle) -> Color {
-        switch style {
-        case .digit: return Color(.secondarySystemFill)
-        case .function: return Color(.tertiarySystemFill)
-        case .memory: return Color(.quaternarySystemFill)
-        case .op: return .orange
-        case .equals: return .accentColor
-        }
-    }
-}
-
-struct HistoryView: View {
-    @ObservedObject var viewModel: CalculatorViewModel
-    @Binding var isPresented: Bool
+    @ObservedObject var viewModel: ContactsViewModel
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         NavigationStack {
             Group {
-                if viewModel.history.isEmpty {
-                    ContentUnavailableView("История пуста", systemImage: "clock")
-                } else {
-                    List(viewModel.history) { item in
-                        Button {
-                            viewModel.selectHistory(item)
-                            isPresented = false
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(item.expression)
-                                    .foregroundStyle(.secondary)
-                                Text("= \(formatNumber(item.result))")
-                                    .font(.title3.monospacedDigit())
-                                    .foregroundStyle(.primary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("historyItem")
+                switch viewModel.state {
+                case .idle, .loading:
+                    ProgressView("loading")
+                case .denied:
+                    ContentUnavailableView {
+                        Label("noAccess", systemImage: "lock")
+                    } actions: {
+                        settingsButton
                     }
+                case .failed:
+                    ContentUnavailableView {
+                        Label("readError", systemImage: "exclamationmark.triangle")
+                    } actions: {
+                        Button("retry") {
+                            Task { await viewModel.load() }
+                        }
+                    }
+                case .ready:
+                    contactList
                 }
             }
-            .navigationTitle("История")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                Button("Закрыть") { isPresented = false }
+            .navigationTitle("contacts")
+        }
+    }
+
+    private var settingsButton: some View {
+        Button("settings") {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                openURL(url)
+            }
+        }
+    }
+
+    private var contactList: some View {
+        let contacts = viewModel.results
+        return List {
+            Section {
+                ForEach(contacts) { contact in
+                    NavigationLink {
+                        ContactDetails(contact: contact)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(contact.name)
+                                if let phone = contact.phones.first {
+                                    Text(phone).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if !contact.emails.isEmpty {
+                                Image(systemName: "envelope").accessibilityLabel("email")
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("found \(contacts.count)")
+            }
+        }
+        .overlay {
+            if contacts.isEmpty {
+                if viewModel.search.isEmpty {
+                    ContentUnavailableView("empty", systemImage: "person.crop.circle")
+                } else {
+                    ContentUnavailableView("noResults", systemImage: "magnifyingglass")
+                }
+            }
+        }
+        .searchable(text: $viewModel.search, prompt: "search")
+        .toolbar {
+            Button {
+                viewModel.ascending.toggle()
+            } label: {
+                Text(viewModel.ascending ? LocalizedStringKey("ascending") : "descending")
+            }
+            if viewModel.access == .limited {
+                settingsButton
             }
         }
     }
 }
 
-#Preview {
-    ContentView(viewModel: CalculatorViewModel())
+struct ContactDetails: View {
+    let contact: Contact
+
+    var body: some View {
+        List {
+            Text(contact.name).font(.title2)
+            if !contact.phones.isEmpty {
+                Section("phones") {
+                    ForEach(contact.phones.indices, id: \.self) { Text(contact.phones[$0]) }
+                }
+            }
+            if !contact.emails.isEmpty {
+                Section("email") {
+                    ForEach(contact.emails.indices, id: \.self) { Text(contact.emails[$0]) }
+                }
+            }
+            if !contact.company.isEmpty {
+                LabeledContent("company", value: contact.company)
+            }
+            if !contact.job.isEmpty {
+                LabeledContent("job", value: contact.job)
+            }
+        }
+        .textSelection(.enabled)
+        .navigationTitle("contact")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }
