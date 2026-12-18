@@ -5,7 +5,7 @@ nonisolated struct Account: Codable, Equatable {
     let token: String
 }
 
-nonisolated struct Message: Decodable, Identifiable {
+nonisolated struct Message: Codable, Identifiable {
     let id: Int
     let from: String
     let data: Content
@@ -45,7 +45,7 @@ nonisolated struct Message: Decodable, Identifiable {
 }
 
 nonisolated enum APIError: Error {
-    case credentials, expired, network, server, storage
+    case credentials, expired, network, server, storage, rejected
 }
 
 nonisolated struct API {
@@ -71,6 +71,9 @@ nonisolated struct API {
             throw APIError.credentials
         }
         if status == 401 { throw APIError.expired }
+        if url == base.appending(path: "messages") && (400...499).contains(status) && status != 408 {
+            throw APIError.rejected
+        }
         guard (200...299).contains(status) else { throw APIError.server }
         return data
     }
@@ -97,11 +100,11 @@ nonisolated struct API {
         return try JSONDecoder().decode([String].self, from: data)
     }
 
-    func messages(_ channel: String, from id: Int, reverse: Bool) async throws -> [Message] {
+    func messages(_ channel: String, from id: Int, reverse: Bool, limit: Int = limit) async throws -> [Message] {
         let url = base.appending(path: "channel").appending(component: channel).appending(queryItems: [
             URLQueryItem(name: "lastKnownId", value: String(id)),
             URLQueryItem(name: "reverse", value: String(reverse)),
-            URLQueryItem(name: "limit", value: String(Self.limit))
+            URLQueryItem(name: "limit", value: String(min(limit, Self.limit)))
         ])
         return try JSONDecoder().decode([Message].self, from: await request(url))
     }

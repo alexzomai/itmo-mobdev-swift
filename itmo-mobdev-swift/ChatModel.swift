@@ -1,39 +1,32 @@
 import Foundation
 import Observation
+import SwiftData
 
 @MainActor @Observable class Room {
+    let saved: ChannelState
     let name: String
-    let drafts: Drafts
-    var draft: Draft {
-        didSet { drafts[name] = draft }
-    }
     var messages: [Message] = []
+    var queue: [Outgoing] = []
     var position: Int?
+    var atBottom = true
     var loading = false
-    var loaded = false
-    var latestID = 0
-    var more = true
+    var sending = false
+    var editing: UUID?
     var error: APIError?
     var failedPage = false
-    var sending = false
-    var sendError: APIError?
+    var loaded: Bool { saved.history != nil }
+    var more: Bool
 
-    init(_ name: String, drafts: Drafts) {
-        self.name = name
-        self.drafts = drafts
-        draft = drafts[name]
+    init(_ saved: ChannelState) {
+        self.saved = saved
+        name = saved.name
+        more = saved.history == nil || saved.more
     }
 
-    func merge(_ page: [Message]) {
-        var ids = Set(messages.map(\.id))
-        messages += page.filter { ids.insert($0.id).inserted }
-        messages.sort { $0.id < $1.id }
-    }
-
-    func editPending() {
-        guard !sending, let text = draft.pending else { return }
-        draft = Draft(text: draft.text.isEmpty ? text : text + "\n" + draft.text)
-        sendError = nil
+    func merged(_ page: [Message]) -> [Message] {
+        var byID = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+        for message in page { byID[message.id] = message }
+        return byID.values.sorted { $0.id < $1.id }
     }
 }
 
@@ -47,21 +40,47 @@ import Observation
 }
 
 @MainActor @Observable class ChatModel {
-    private var api: API
+    var api: API
     var account: Account?
+    var storage: Storage?
+    var images: ImageCache?
     var signingIn = false
     var loginError: APIError?
-    var channels: [String] = []
+    var channels: [String] { storage?.mailbox.channels ?? [] }
     var loading = false
     var error: APIError?
     var selected: String?
     var rooms: [String: Room] = [:]
     var thumbnails: [String: Photo] = [:]
     var photo: Photo?
+    var active = false
+    var online = false
+    var permissionDenied = false
+    var polling: Task<Void, Never>?
+    var destination: (user: String, channel: String)?
+    var notify: (@MainActor (String, String, Int) -> Void)?
+    var removeAlerts: (@MainActor (String) -> Void)?
+    private let databaseURL: URL?
 
-    init(api: API = API(), account: Account? = nil) {
+    init(api: API = API(), account: Account? = nil, databaseURL: URL? = nil) {
         self.api = api
-        self.account = account
+        self.databaseURL = databaseURL
+        if let account { restore(account) }
+    }
+
+    func restore(_ account: Account) {
+        do {
+            let storage = try Storage(user: account.name, url: databaseURL)
+            rooms = try storage.restore()
+            self.storage = storage
+            images = ImageCache(user: account.name, root: databaseURL?.deletingLastPathComponent() ?? .cachesDirectory)
+            self.account = account
+            loginError = nil
+            followNotification()
+            restartPolling()
+        } catch {
+            loginError = .storage
+        }
     }
 
     func login(_ name: String, password: String) async {
@@ -72,7 +91,7 @@ import Observation
         do {
             let account = try await api.login(name, password)
             try Keychain.save(account)
-            self.account = account
+            restore(account)
         } catch {
             loginError = failure(error)
         }
@@ -80,112 +99,118 @@ import Observation
 
     func logout(expired: Bool = false) {
         guard let account else { return }
+        polling?.cancel()
+        polling = nil
         api.resetSession()
         self.account = nil
-        Keychain.clear()
-        Drafts(user: account.name).clear()
+        if Keychain.read() == account { Keychain.clear() }
+        loginError = expired ? .expired : nil
+        if !expired {
+            do { try storage?.clear() } catch { loginError = .storage }
+            if let images { Task { await images.clear() } }
+            removeAlerts?(cacheKey(account.name))
+            if destination?.user == cacheKey(account.name) { destination = nil }
+        }
         selected = nil
         rooms = [:]
-        channels = []
+        storage = nil
+        images = nil
         photo = nil
         thumbnails = [:]
+        permissionDenied = false
         loading = false
         error = nil
-        loginError = expired ? .expired : nil
     }
 
-    private func failure(_ error: Error) -> APIError {
+    func failure(_ error: Error) -> APIError {
         let reason = error as? APIError ?? (error is URLError ? .network : .server)
         if reason == .expired { logout(expired: true) }
         return reason
     }
 
-    func loadChannels() async {
-        guard account != nil, !loading else { return }
-        let current = api.session
-        loading = true
-        error = nil
-        defer { if current === api.session { loading = false } }
+    @discardableResult
+    func save(_ room: Room? = nil, messages: [Message]? = nil, queue: [Outgoing]? = nil) -> Bool {
+        guard let storage else { return false }
         do {
-            let result = try await api.channels()
-            guard current === api.session else { return }
-            channels = result
+            if let room {
+                guard rooms[room.name] === room else { return false }
+                if let queue { room.saved.outbox = try JSONEncoder().encode(queue) }
+                if let messages {
+                    if !room.loaded { evictHistory(except: room) }
+                    room.saved.history = try JSONEncoder().encode(messages.suffix(Storage.historyLimit))
+                    room.saved.more = room.more || messages.count > Storage.historyLimit
+                }
+            }
+            try storage.context.save()
+            if let messages { room?.messages = messages }
+            if let queue { room?.queue = queue }
+            return true
         } catch {
-            guard current === api.session else { return }
-            let reason = failure(error)
-            if current === api.session { self.error = reason }
+            storage.context.rollback()
+            if let room { room.error = .storage } else { self.error = .storage }
+            return false
         }
+    }
+
+    private func evictHistory(except room: Room) {
+        let cached = rooms.values.filter { $0.loaded && $0 !== room }
+        guard cached.count >= Storage.roomLimit,
+              let oldest = cached.filter({ $0.name != selected }).min(by: { $0.saved.accessed < $1.saved.accessed }) else { return }
+        oldest.saved.history = nil
+        oldest.messages = []
+        oldest.position = nil
+        oldest.atBottom = true
+        oldest.more = true
+        let links = Set(rooms.values.flatMap { $0.messages.compactMap { $0.data.Image?.link } })
+        thumbnails = thumbnails.filter { links.contains($0.key) }
+    }
+
+    func room(named name: String) -> Room? {
+        if let room = rooms[name] { return room }
+        guard let room = storage?.create(name) else { return nil }
+        rooms[name] = room
+        return room
     }
 
     func open(_ name: String) {
-        guard let account else { return }
-        let room = rooms[name] ?? Room(name, drafts: Drafts(user: account.name))
-        rooms[name] = room
+        guard let room = room(named: name) else { return }
         selected = name
-        if !room.loaded && room.error == nil {
-            Task { await load(room) }
-        }
+        room.saved.accessed = Date()
+        if room.position == nil { room.position = -1 }
+        save(room)
+        prepareImages(room.messages)
+        Task { await load(room) }
     }
 
-    func load(_ room: Room, older: Bool = false) async {
-        guard rooms[room.name] === room, !room.loading else { return }
-        room.loading = true
-        room.error = nil
-        defer { room.loading = false }
-        let reverse = older || !room.loaded
-        var cursor = reverse ? room.messages.first?.id ?? Int(Int32.max) : room.latestID
-        do {
-            while true {
-                let page = try await api.messages(room.name, from: cursor, reverse: reverse)
-                guard rooms[room.name] === room else { return }
-                room.merge(page)
-                if !room.loaded {
-                    room.position = room.draft.pending == nil ? room.messages.last?.id : -1
-                }
-                room.loaded = true
-                for message in page {
-                    if let link = message.data.Image?.link, thumbnails[link] == nil {
-                        let thumbnail = Photo(link)
-                        thumbnails[link] = thumbnail
-                        Task { await loadImage(thumbnail, full: false) }
-                    }
-                }
-                room.latestID = max(room.latestID, page.map(\.id).max() ?? 0)
-                if reverse {
-                    room.more = page.count == API.limit && room.messages.first?.id != cursor
-                    break
-                }
-                guard page.count == API.limit, room.latestID > cursor else { break }
-                cursor = room.latestID
+    func followNotification() {
+        guard let destination, let account, cacheKey(account.name) == destination.user else { return }
+        self.destination = nil
+        photo = nil
+        open(destination.channel)
+    }
+
+    func markRead(_ room: Room) {
+        guard active, selected == room.name, room.atBottom, photo == nil,
+              rooms[room.name] === room, room.loaded, let cursor = room.saved.cursor,
+              room.saved.unread > 0 || room.saved.readID < cursor else { return }
+        room.saved.readID = cursor
+        room.saved.unread = 0
+        save(room)
+    }
+
+    func toggleMute(_ room: Room) {
+        room.saved.muted.toggle()
+        save(room)
+    }
+
+    func prepareImages(_ messages: [Message]) {
+        for message in messages {
+            guard let link = message.data.Image?.link else { continue }
+            let image = thumbnails[link] ?? Photo(link)
+            thumbnails[link] = image
+            if image.data == nil && !image.loading {
+                Task { await loadImage(image, full: false) }
             }
-        } catch {
-            guard rooms[room.name] === room else { return }
-            room.failedPage = older
-            room.error = failure(error)
-        }
-    }
-
-    func send(_ room: Room, retry: Bool = false) async {
-        guard let account, rooms[room.name] === room, !room.sending else { return }
-        if !retry {
-            let text = room.draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, room.draft.pending == nil else { return }
-            room.draft = Draft(pending: text)
-            room.position = -1
-        }
-        guard let text = room.draft.pending else { return }
-        room.sending = true
-        room.sendError = nil
-        defer { room.sending = false }
-        do {
-            let id = try await api.send(text, to: room.name, as: account)
-            guard rooms[room.name] === room else { return }
-            room.merge([Message(id: id, from: account.name, text: text)])
-            room.draft.pending = nil
-            room.position = id
-        } catch {
-            guard rooms[room.name] === room else { return }
-            room.sendError = failure(error)
         }
     }
 
@@ -196,18 +221,22 @@ import Observation
     }
 
     func loadImage(_ image: Photo, full: Bool) async {
-        guard !image.loading, account != nil else { return }
-        let current = api.session
+        guard let images, !image.loading, full ? photo === image : thumbnails[image.id] === image else { return }
         image.loading = true
-        image.data = nil
         image.error = nil
         defer { image.loading = false }
         do {
+            if !full, let data = await images.read(image.id) {
+                image.data = data
+                return
+            }
+            guard self.images === images, online else { throw APIError.network }
             let data = try await api.image(image.id, full: full)
-            guard current === api.session else { return }
+            guard self.images === images else { return }
             image.data = data
+            if !full { try? await images.write(data, for: image.id) }
         } catch {
-            guard current === api.session else { return }
+            guard self.images === images else { return }
             image.error = failure(error)
         }
     }

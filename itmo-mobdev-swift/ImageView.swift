@@ -15,6 +15,9 @@ struct PhotoView: View {
                     .accessibilityLabel("openImage")
             }
         } else if photo.error != nil || photo.data != nil {
+            if full && photo.error == .network {
+                Text("originalOffline").multilineTextAlignment(.center)
+            }
             RetryView(error: photo.error ?? .server) {
                 Task { await model.loadImage(photo, full: full) }
             }

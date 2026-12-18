@@ -8,6 +8,7 @@ extension APIError {
         case .network: "network"
         case .server: "server"
         case .storage: "storage"
+        case .rejected: "rejected"
         }
     }
 }
@@ -57,9 +58,6 @@ struct ContentView: View {
                 } action: { landscape = $0 }
                 .ignoresSafeArea(.keyboard)
         }
-        .onChange(of: model.account, initial: true) {
-            if model.account != nil { Task { await model.loadChannels() } }
-        }
         .fullScreenCover(item: $model.photo) { photo in
             ImageView(model: model, photo: photo)
         }
@@ -73,6 +71,19 @@ struct ContentView: View {
                 HStack {
                     Text(name).foregroundStyle(.primary)
                     Spacer()
+                    if let state = model.rooms[name]?.saved {
+                        if state.muted {
+                            Image(systemName: "bell.slash").accessibilityLabel("muted")
+                        }
+                        if state.unread > 0 {
+                            Text(state.unread.formatted())
+                                .font(.caption.bold())
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .foregroundStyle(.white)
+                                .background(Color.accentColor, in: Capsule())
+                                .accessibilityLabel(Text("newCount \(state.unread)"))
+                        }
+                    }
                     if model.selected == name {
                         Image(systemName: "checkmark")
                     } else if !landscape {
@@ -87,7 +98,20 @@ struct ContentView: View {
         .navigationTitle("channels")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            let enabled = model.storage?.mailbox.alerts == true
+            Button {
+                Task { await model.toggleAlerts() }
+            } label: {
+                Image(systemName: enabled ? "bell.fill" : "bell")
+            }
+            .accessibilityLabel(enabled ? LocalizedStringKey("alertsOff") : "alertsOn")
             Button("logout", systemImage: "rectangle.portrait.and.arrow.right") { model.logout() }
+        }
+        .alert("denied", isPresented: $model.permissionDenied) {
+            Button("settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+            Button("cancel", role: .cancel) {}
         }
         .refreshable { await model.loadChannels() }
         .overlay {
@@ -101,7 +125,7 @@ struct ContentView: View {
         }
         .safeAreaInset(edge: .top) {
             if let error = model.error {
-                RetryView(error: error) { Task { await model.loadChannels() } }
+                RetryView(error: error, cached: !model.channels.isEmpty) { Task { await model.loadChannels() } }
             }
         }
     }
@@ -167,11 +191,13 @@ struct LoginView: View {
 
 struct RetryView: View {
     let error: APIError
+    var cached = false
     let retry: () -> Void
 
     var body: some View {
         VStack {
             Text(error.title).foregroundStyle(.red)
+            if cached { Text("cached").foregroundStyle(.secondary) }
             Button("retry", action: retry)
         }
         .font(.callout)
